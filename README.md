@@ -2,6 +2,7 @@
 
 **rxbp** is a Python library that integrates *backpressure* into the *Observable* via *Flowables*. 
 
+The development of this project continues as a research project called [guzzi](https://github.com/MichaelSchneeberger/guzzi).
 
 ## Features
 
