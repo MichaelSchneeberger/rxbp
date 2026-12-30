@@ -25,8 +25,8 @@ from rxbp.flowabletree.operations.asyncshare.observer import SharedObserver
 
 
 @dataclassabc(frozen=True)
-class CancellableAsyncFlowableNode[U](SingleChildFlowableNode[U, U]):
-    child: FlowableNode
+class AsyncLifetimeFlowableNode[U](SingleChildFlowableNode[U, U]):
+    child: FlowableNode[U]
 
     @do()
     def unsafe_subscribe(
@@ -34,35 +34,38 @@ class CancellableAsyncFlowableNode[U](SingleChildFlowableNode[U, U]):
     ) -> tuple[State, SubscriptionResult]:
         assert self in state.async_shared_observers
 
-        shared = ShareSharedMemory(
+        transition = ToStateTransition(
+            ActiveState(
+                subscription_cnt=0,
+                buffer_map=ActiveState.BufferMap(
+                    mapping={},
+                    next_index=0,
+                    first_index=0,
+                ),
+                is_completed=False,
+                is_outer_cancelled=False,
+                action=ActiveState.ActionEnum(),
+                _downstream_certificates={},
+                _upstream_certificate=None,
+             )
+        )
+
+
+        shared = ShareSharedMemory[U](
             # subscribe_certificate=None,
             upstream_cancellation=None,  # type: ignore
             deferred_handler=None,  # type: ignore
             lock=Lock(),
-            transition=ToStateTransition(
-                ActiveState(
-                    subscription_cnt=0,
-                    buffer_map=ActiveState.BufferMap(
-                        mapping={},
-                        next_index=0,
-                        first_index=0,
-                    ),
-                    is_completed=False,
-                    is_outer_cancelled=False,
-                    action=ActiveState.ActionEnum(),
-                    _downstream_certificates={},
-                    _upstream_certificate=None,
-                 )
-            ),
+            transition=transition,
             buffer_lock=Lock(),
             first_index=0,
             buffer=[],
         )
 
-        observer = SharedObserver(
+        observer = SharedObserver[U](
             shared=shared,
             weight=args.weight,
-            # ack_observers={},
+            ack_observers={},
             # cancellations={},
         )
 
@@ -72,11 +75,12 @@ class CancellableAsyncFlowableNode[U](SingleChildFlowableNode[U, U]):
         #     stack=get_frame_summary(),
         #     validated=False,
         # )
-        # state = state.copy(
-        #     async_shared_observers=state.async_shared_observers | {self: observer},
-        # )
+        state = state.copy(
+            async_shared_observers=state.async_shared_observers | {self: observer},
+        )
 
         # state.async_shared_observers[self] = observer
+        return self.child.unsafe_subscribe(state, args)
 
 
 @dataclassabc(frozen=True)
@@ -122,8 +126,28 @@ class AsyncShareFlowableNode[U](SingleChildFlowableNode[U, U]):
     ) -> tuple[State, SubscriptionResult]:
         # asnyc_shared = AsyncFlowableNode(child=self.child)
 
-        observer = state.async_shared_observers[self]
+        if self.async_ in state.async_shared_observers:
+            observer = state.async_shared_observers[self.async_]
+
+        else:
+            raise Exception("Async share ")
+
         shared = observer.shared
+
+        downstream_cancellation = ShareCancellation(
+            id=id,
+            shared=shared,
+            upstream_cancellation=shared.upstream_cancellation,
+            _certificate=None,
+        )
+
+        ack_observer = ShareAckObserver(
+            shared=shared,
+            observer=args.observer,
+            id=id,
+            cancellation=downstream_cancellation,
+            weight=args.weight,
+        )
 
         transition = SubscriptionTransition(
             child=None,
@@ -133,6 +157,26 @@ class AsyncShareFlowableNode[U](SingleChildFlowableNode[U, U]):
         with state.async_shared_lock:
             transition.child = state.async_shared_observers
             state.async_shared_observers = transition
+
+        match state := transition.get_state():
+            case ActiveState(action=ActiveState.ActivateSubscription()):
+                pass
+
+            case ActiveState(action=ActiveState.Subscribe()):
+
+
+                observer.ack_observers[id] = ack_observer
+
+                # assert isinstance(shared.transition.state, InitState)
+
+                return state, SubscriptionResult(
+                    cancellable=downstream_cancellation,
+                    certificate=result.certificate,
+                )
+
+
+def init_share_flowable_node[V](child: FlowableNode[V]):
+    return ShareFlowableNode[V](child=child)
 
         # observer = None
         # with state.async_shared_lock:
@@ -216,30 +260,3 @@ class AsyncShareFlowableNode[U](SingleChildFlowableNode[U, U]):
 
         # id = 0
 
-        downstream_cancellation = ShareCancellation(
-            id=id,
-            shared=shared,
-            upstream_cancellation=shared.upstream_cancellation,
-            _certificate=None,
-        )
-
-        ack_observer = ShareAckObserver(
-            shared=shared,
-            observer=args.observer,
-            id=id,
-            cancellation=downstream_cancellation,
-            weight=args.weight,
-        )
-
-        observer.ack_observers[id] = ack_observer
-
-        # assert isinstance(shared.transition.state, InitState)
-
-        return state, SubscriptionResult(
-            cancellable=downstream_cancellation,
-            certificate=result.certificate,
-        )
-
-
-def init_share_flowable_node[V](child: FlowableNode[V]):
-    return ShareFlowableNode[V](child=child)

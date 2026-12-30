@@ -31,7 +31,7 @@ from rxbp.flowabletree.operations.asyncshare.ackobserver import ShareAckObserver
 class SharedObserver[V](Observer[V]):
     ack_observers: dict[DownstreamID, ShareAckObserver]
     # cancellations: dict[int, CancellationState]
-    shared: ShareSharedMemory
+    shared: ShareSharedMemory[V]
     weight: int
 
     @do()

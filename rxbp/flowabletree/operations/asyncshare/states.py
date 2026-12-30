@@ -5,7 +5,6 @@ from enum import Enum, auto
 
 from dataclasses import dataclass, replace
 
-from continuationmonad.typing import ContinuationCertificate
 from continuationmonad.typing import DeferredHandler, ContinuationCertificate
 
 from rxbp.cancellable import Cancellable
@@ -56,13 +55,42 @@ type ItemIndex = int
 @dataclass(frozen=False)
 class ActiveState(ShareState):
     """
-    In active state, the async share observer has not terminated (either via on_completed or on_error).
+    In active state, the async share observer has not terminated.
     """
+
+    # Fields
+    ########
+
+    # counts downstream subscriptions
+    subscription_cnt: int
+
+    weights: dict[DownstreamID, int]
+
+    # maps each downstream subscription to its corresponding item in the buffer
+    buffer_map: BufferMap
+
+    # true if the upstream subscription completed
+    # note: The async share observer remains in active state as long as the last
+    #       received item has not been sent to all downstream observers.
+    is_completed: bool
+
+    # true if the lifetime flowable node is cancelled
+    is_outer_cancelled: bool
+
+    # selected action
+    action: ActionEnum
+
+    # # certificates to stop the continuation of downstream requests
+    # downstream_certificates: dict[DownstreamID, ContinuationCertificate]
+    
+    # # stores certificates from requesting next upstrema item or awaiting downstream requests
+    # _downstream_certificates: dict[int, ContinuationCertificate]
+    # _upstream_certificate: ContinuationCertificate
 
     @dataclass(frozen=True)
     class BufferMap:
         """
-        Maintains a mapping between the received item index and the coresponding position in the internal buffer.
+        Maintains a mapping between active downstream subscriptions and the corresponding item in the buffer
         """
 
         # Maps each downstream ID to its current item index.
@@ -72,11 +100,13 @@ class ActiveState(ShareState):
         first_index: ItemIndex
 
         # Represents the next item that will be appended to the buffer
-        # The last_buffer_index determines if either the next downstream item is taken from the buffer or requested from upst pvream.
-        # It is updated when receiving on_next call.
         next_index: ItemIndex
 
         def get_active_downstream(self):
+            """
+            Active downstream observers received items, e.g., they did not call cancel().
+            """
+
             yield self.mapping.keys()
 
         def is_waiting(self, id: DownstreamID):
@@ -211,11 +241,12 @@ class ActiveState(ShareState):
 
     @dataclass(frozen=True)
     class OnNextBase(ActionEnum):
-        buffer_map: ActiveState.BufferMap
-
-        def should_add_to_buffer(self):
-            buffer_map = self.buffer_map
-            return buffer_map.first_index != buffer_map.next_index
+        add_to_buffer: bool
+        # buffer_map: ActiveState.BufferMap
+        #
+        # def should_add_to_buffer(self):
+        #     buffer_map = self.buffer_map
+        #     return buffer_map.first_index != buffer_map.next_index
 
     @dataclass(frozen=True)
     class OnNext(OnNextBase): ...
@@ -235,46 +266,49 @@ class ActiveState(ShareState):
 
     @dataclass(frozen=True)
     class AwaitUpstream(ActionEnum):
-        certificate: ContinuationCertificate
+        pop_buffer: bool
+        # certificate: ContinuationCertificate
 
+    @dataclass(frozen=True)
     class OnNextFromBuffer(ActionEnum):
-        pass
+        pop_buffer: bool
 
 
-    # Fields
-    ########
-
-    # counts downstream subscriptions
-    subscription_cnt: int
-
-    buffer_map: BufferMap
-
-    # is_awaiting_upstream: bool
-
-    is_completed: bool
-
-    is_outer_cancelled: bool
-
-    action: ActionEnum
-
-    # # The cancellation returned when subscribing to the upstream observer.
-    # upstream_cancellation: Cancellable | None
+    # # Fields
+    # ########
     #
-    # # modified synchronously
-    # deferred_handler: DeferredHandler | None
-
-    # # Stores downstream weights, determined the weight requested from upstream
-    # # The weights are updated when downstream requests the next item, weights are removed when downstream cancels.
-    # weights: dict[int, int]
-
-    # Stores certificates from requesting next item from upstream observer.
-    _downstream_certificates: dict[int, ContinuationCertificate]
-    _upstream_certificate: ContinuationCertificate
+    # # counts downstream subscriptions
+    # subscription_cnt: int
+    #
+    # buffer_map: BufferMap
+    #
+    # # is_awaiting_upstream: bool
+    #
+    # is_completed: bool
+    #
+    # is_outer_cancelled: bool
+    #
+    # action: ActionEnum
+    #
+    # # # The cancellation returned when subscribing to the upstream observer.
+    # # upstream_cancellation: Cancellable | None
+    # #
+    # # # modified synchronously
+    # # deferred_handler: DeferredHandler | None
+    #
+    # # # Stores downstream weights, determined the weight requested from upstream
+    # # # The weights are updated when downstream requests the next item, weights are removed when downstream cancels.
+    # # weights: dict[int, int]
+    #
+    # # Stores certificates from requesting next item from upstream observer.
+    # _downstream_certificates: dict[int, ContinuationCertificate]
+    # _upstream_certificate: ContinuationCertificate
 
 
     def copy(
         self, 
         subscription_cnt: int | None = None,
+        weights: dict[DownstreamID, int] | None = None,
         buffer_map: BufferMap | None = None,
         is_awaiting_upstream: bool | None = None,
         is_completed: bool | None = None,
@@ -284,6 +318,8 @@ class ActiveState(ShareState):
         def gen_args():
             if subscription_cnt is not None:
                 yield 'subscription_cnt', subscription_cnt
+            if weights is not None:
+                yield 'weights', weights
             if action is not None:
                 yield 'action', action
             else:
@@ -302,9 +338,9 @@ class ActiveState(ShareState):
     # def get_subscription_count(self) -> int:
     #     return len(self._downstream_certificates)
 
-    def get_downstream_certificate(self, id: DownstreamID):
-        assert self._upstream_certificate.validated
-        return self._downstream_certificates[id]
+    # def get_downstream_certificate(self, id: DownstreamID):
+    #     assert self._upstream_certificate.validated
+    #     return self._downstream_certificates[id]
 
 
 
@@ -313,6 +349,24 @@ class TerminatedState(ShareState):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class OnCompletedState(TerminatedState):
+    send_ids: tuple[int, ...]
+    requested_certificates: dict[int, ContinuationCertificate]
+    # pass
+
+
+@dataclass(frozen=True, slots=True)
+class OnErrorState(TerminatedState):
+    send_ids: tuple[int, ...]
+    requested_certificates: dict[int, ContinuationCertificate]
+    # pass
+
+
+@dataclass(frozen=True, slots=True)
+class CancelledState(TerminatedState):
+    # requested_certificates: dict[int, ContinuationCertificate]
+    certificate: ContinuationCertificate
 
 # @dataclass(frozen=False)
 # class RemoveBufferItemsStateMixin(ActiveState):
@@ -402,88 +456,88 @@ class TerminatedState(ShareState):
 # ---------------------------
 
 
-@dataclass(frozen=False)
-class AwaitDownstreamStateMixin(ActiveState):
-    """
-    on_next upstream call received, await first synced downstream request.
-    There are no valid certificates stored in the shared observer.
-    """
-
-    # """Newest upstream item has been sent downstream, await downstream request."""
-
-    def is_synced(self, id: int):
-        return self.last_buffer_index == self.buffer_map[id]
-
-    @property
-    def buffer_item(self):
-        return self.first_buffer_index != self.last_buffer_index
-
-
-@dataclass(frozen=False)
-class RequestFromCancelledDownstreamState(
-    StopContinuationStateMixin, AwaitDownstreamStateMixin
-):
-    """New item requested after downstream was cancelled, stop continuation using the certificate."""
-
-
-@dataclass(frozen=False, slots=True)
-class OnNext(AwaitDownstreamStateMixin):
-    """New item received."""
-
-    # IDs referencing downstream observers that poin to the last item in the buffer
-    # send_ids: tuple[int, ...]
-
-    # buffer_item: bool
-
-
-@dataclass(frozen=False)
-class AwaitDownstreamAfterCancelState(
-    RemoveBufferItemsStateMixin, AwaitDownstreamStateMixin
-):
-    """Downstream branch has been cancelled, remove items from buffer if necessary."""
-
-
-@dataclass(frozen=False)
-class AwaitDownstreamAfterSubscriptionState(AwaitDownstreamStateMixin):
-    """Downstream branch has been cancelled, remove items from buffer if necessary."""
-
-    # certificate: ContinuationCertificate
-
+# @dataclass(frozen=False)
+# class AwaitDownstreamStateMixin(ActiveState):
+#     """
+#     on_next upstream call received, await first synced downstream request.
+#     There are no valid certificates stored in the shared observer.
+#     """
+#
+#     # """Newest upstream item has been sent downstream, await downstream request."""
+#
+#     def is_synced(self, id: int):
+#         return self.last_buffer_index == self.buffer_map[id]
+#
+#     @property
+#     def buffer_item(self):
+#         return self.first_buffer_index != self.last_buffer_index
+#
+#
+# @dataclass(frozen=False)
+# class RequestFromCancelledDownstreamState(
+#     StopContinuationStateMixin, AwaitDownstreamStateMixin
+# ):
+#     """New item requested after downstream was cancelled, stop continuation using the certificate."""
+#
+#
+# @dataclass(frozen=False, slots=True)
+# class OnNext(AwaitDownstreamStateMixin):
+#     """New item received."""
+#
+#     # IDs referencing downstream observers that poin to the last item in the buffer
+#     # send_ids: tuple[int, ...]
+#
+#     # buffer_item: bool
+#
+#
+# @dataclass(frozen=False)
+# class AwaitDownstreamAfterCancelState(
+#     RemoveBufferItemsStateMixin, AwaitDownstreamStateMixin
+# ):
+#     """Downstream branch has been cancelled, remove items from buffer if necessary."""
+#
+#
+# @dataclass(frozen=False)
+# class AwaitDownstreamAfterSubscriptionState(AwaitDownstreamStateMixin):
+#     """Downstream branch has been cancelled, remove items from buffer if necessary."""
+#
+#     # certificate: ContinuationCertificate
+#
 
 # Terminated
 # ----------
 
 
 
-
-@dataclass(frozen=True, slots=True)
-class OnCompletedState(TerminatedState):
-    send_ids: tuple[int, ...]
-    requested_certificates: dict[int, ContinuationCertificate]
-    # pass
-
-
+#
 # @dataclass(frozen=True, slots=True)
-# class ErrorStateMixin(TerminatedStateMixin):
-#     exception: Exception
-
-
-@dataclass(frozen=True, slots=True)
-class OnErrorState(TerminatedState):
-    send_ids: tuple[int, ...]
-    requested_certificates: dict[int, ContinuationCertificate]
-    # pass
-
-
+# class OnCompletedState(TerminatedState):
+#     send_ids: tuple[int, ...]
+#     requested_certificates: dict[int, ContinuationCertificate]
+#     # pass
+#
+#
+# # @dataclass(frozen=True, slots=True)
+# # class ErrorStateMixin(TerminatedStateMixin):
+# #     exception: Exception
+#
+#
 # @dataclass(frozen=True, slots=True)
-# class HasErroredState(ErrorStateMixin):
-#     pass
-
-
-@dataclass(frozen=True, slots=True)
-class CancelledState(TerminatedState):
-    # requested_certificates: dict[int, ContinuationCertificate]
-    certificate: ContinuationCertificate
+# class OnErrorState(TerminatedState):
+#     send_ids: tuple[int, ...]
+#     requested_certificates: dict[int, ContinuationCertificate]
+#     # pass
+#
+#
+# # @dataclass(frozen=True, slots=True)
+# # class HasErroredState(ErrorStateMixin):
+# #     pass
+#
+#
+# @dataclass(frozen=True, slots=True)
+# class CancelledState(TerminatedState):
+#     # requested_certificates: dict[int, ContinuationCertificate]
+#     certificate: ContinuationCertificate
 
 
 # @dataclass(frozen=True, slots=True)

@@ -83,33 +83,35 @@ class SubscriptionTransition(ShareStateTransition):
         match state := self.child.get_state():
 
             case ActiveState():
-                id = state.subscription_cnt + 1
+                subscription_cnt = state.subscription_cnt + 1
+                weights = state.weights | {subscription_cnt: self.weight}
 
-                # first subscription
-                if id == 1:
+                # first subscription - initiate upstream subscription
+                if subscription_cnt == 1:
+                    action=ActiveState.Subscribe()
 
-                    buffer_map = state.buffer_map
-                    return state.copy(
-                        action=ActiveState.Subscribe(),
-                        buffer_map=buffer_map.copy(
-
-                            # initialize the item index for the subscribed observer
-                            mapping=buffer_map.mapping | {id: buffer_map.next_index},
-                        ),
-                    )
-
-                # trampoline the subsequent subscriptions before sending first items downstream
+                # subsequent subscriptions - schedule the activation of the downstream observer
+                # on the subscription trampoline
                 else:
-                    return state.copy(
-                        action=ActiveState.TrampolineSubscription()
-,
-                    )
+                    action=ActiveState.TrampolineSubscription()
+
+                buffer_map = state.buffer_map
+                return state.copy(
+                    subscription_cnt=subscription_cnt,
+                    weights=weights,
+                    action=action,
+                    buffer_map=buffer_map.copy(
+
+                        # initialize the item index for the subscribed observer
+                        mapping=buffer_map.mapping | {subscription_cnt: buffer_map.next_index},
+                    ),
+                )
 
             case TerminatedState():
                 """
-                If the share observable was completed or errored, schedule a task that completes or errors
+                If the share observable was terminated (completed or errored), schedule a task that terminates
                 the downstream observer.
-                If the share observable was disposed, ignore subscription.
+                If the share observable was disposed, ignore this subscription.
                 """
 
                 raise NotImplementedError
@@ -134,11 +136,12 @@ class TrampolineSubscriptionTransition(ShareStateTransition):
 @dataclassabc
 class RequestTransition(ShareStateTransition):
     """
-    Downstream request received
+    Downstream requests an item
     """
 
     child: ShareStateTransition
     id: int  # downstream id
+    weight: int
 
     def get_state(self):
         match state := self.child.get_state():
@@ -147,35 +150,34 @@ class RequestTransition(ShareStateTransition):
                 # increment the position within the buffer
                 pop_buffer, buffer_map = state.buffer_map.increment(self.id)
 
-                # downstream is waiting for the next upstream item
+                # observer is waiting for the next upstream item
                 if buffer_map.is_waiting(self.id):
 
-                    # corresponds to the first observer that requests a new item
+                    # first requesting observer - request next item
                     if not state.buffer_map.is_any_downstream_waiting():
-                        return state.copy(
-                            action=ActiveState.RequestNextItem(
-                                pop_buffer=pop_buffer,
-                            ),
-                            buffer_map=buffer_map,
+                        action=ActiveState.RequestNextItem(
+                            pop_buffer=pop_buffer,
                         )
 
-                    # corresponds to a subsequent requests
+                    # subsequent requests - stop continuation of downstream request
                     else:
-                        certificate = state.get_downstream_certificate(self.id)
+                        # certificate = state.downstream_certificates[self.id]
 
-                        return state.copy(
-                            action=ActiveState.AwaitUpstream(
-                                certificate=certificate,
-                            ),
-                            buffer_map=buffer_map,
+                        action=ActiveState.AwaitUpstream(
+                            pop_buffer=pop_buffer,
+                            # certificate=certificate,
                         )
 
                 # send an item from buffer
                 else:
-                    return state.copy(
-                        action=ActiveState.OnNextFromBuffer(),
-                        buffer_map=buffer_map,
+                    action=ActiveState.OnNextFromBuffer(
+                        pop_buffer=pop_buffer,
                     )
+
+                return state.copy(
+                    action=action,
+                    buffer_map=buffer_map,
+                )
 
             case OnCompletedState() | OnErrorState():
                 return state

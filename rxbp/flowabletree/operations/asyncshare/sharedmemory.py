@@ -6,6 +6,7 @@ from threading import Lock
 from continuationmonad.typing import DeferredHandler, ContinuationCertificate
 
 from rxbp.cancellable import Cancellable
+from rxbp.flowabletree.operations.asyncshare.states import DownstreamID
 from rxbp.flowabletree.operations.asyncshare.statetransitions import (
     ShareStateTransition,
 )
@@ -16,7 +17,6 @@ class ShareSharedMemory[V]:
     # # The certificate returned when subscribing to the upstream observer.
     # subscribe_certificate: ContinuationCertificate
 
-    # Todo: include in the InitState
     # The cancellation returned when subscribing to the upstream observer.
     upstream_cancellation: Cancellable | None
 
@@ -31,6 +31,9 @@ class ShareSharedMemory[V]:
     buffer_lock: Lock
     first_index: int
     buffer: list[V]
+
+    # certificates to stop the continuation of downstream requests
+    downstream_certificates: dict[DownstreamID, ContinuationCertificate]
 
     def get_buffer_item(self, index: int):
         with self.buffer_lock:
